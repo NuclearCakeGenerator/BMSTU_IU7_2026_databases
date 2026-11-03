@@ -16,3 +16,7 @@ services:
               source: ./data
               target: /var/lib/postgresql/csv_data
               read_only: true
+            - type: bind
+              source: ./scripts
+              target: /var/lib/postgresql/scripts
+              read_only: true

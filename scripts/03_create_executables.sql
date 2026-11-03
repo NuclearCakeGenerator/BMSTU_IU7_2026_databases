@@ -348,11 +348,9 @@ CREATE OR REPLACE FUNCTION HideEmail (email VARCHAR) returns VARCHAR language pl
 
     name_part, domain_part = email.split('@', 1)
 
-    # Если в имени 1 или 2 символа, заменить фиксированным количеством звездочек
     if len(name_part) <= 2:
         masked_name = name_part[0] + "****"
     else:
-        # Оставляем первую и последнюю букву имени, между ними звездочки
         masked_name = name_part[0] + "*" * (len(name_part)-1) + name_part[-1]
         
     return f"{masked_name}@{domain_part}"
