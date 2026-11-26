@@ -9,11 +9,11 @@ from faker import Faker
 fake = Faker("en_US")
 OUTPUT_DIR = Path(__file__).resolve().parent.parent / "data"
 
-EMPLOYEES_COUNT = 1000
+EMPLOYEES_COUNT = 100
 WORKING_HOURS_COUNT = 1000
 ACCESS_CARDS_COUNT = 1000
-ACCESS_ZONES_COUNT = 1000
-PASSAGES_COUNT = 2000
+ACCESS_ZONES_COUNT = 100
+PASSAGES_COUNT = 100000
 CARD_ASSIGNMENTS_COUNT = 1000
 ACCESS_LEVEL_SPREAD = (1, 15)
 
@@ -40,6 +40,8 @@ def generate_working_hours(count=WORKING_HOURS_COUNT):
 
     for schedule_id in range(1, count + 1):
         start_minutes, end_minutes = [random.randint(0, 1439), random.randint(0, 1439)]
+        if (start_minutes == end_minutes):
+            end_minutes = (start_minutes + 1) % 1439
         start_time = time(
             hour=start_minutes // 60,
             minute=start_minutes % 60,
@@ -230,7 +232,8 @@ def generate_passages(employees, access_cards, access_areas, count=PASSAGES_COUN
         granted = (
             card["card_status"] == "active"
             and employee["access_level"] >= area["security_level"]
-        )
+            and random.randint(1, 100) > 75
+        ) 
         rows.append(
             {
                 "id": passage_id,
