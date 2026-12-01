@@ -3,15 +3,20 @@
 import argparse
 import json
 import os
+from warnings import catch_warnings, filterwarnings
 from collections import Counter
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, make_dataclass
 from datetime import datetime
 from itertools import islice
 from pathlib import Path
 
 import psycopg2
 from psycopg2 import sql
+from sqlalchemy import MetaData, cast, create_engine, func, literal, select, union_all
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.engine import URL
+from sqlalchemy.exc import SAWarning, SQLAlchemyError
 
 
 @dataclass(slots=True)
@@ -177,8 +182,6 @@ def database_queries(cursor):
 
 
 def procedure_query(cursor):
-    # Только процедура обращается к таблицам. FETCH читает её серверный курсор
-    # в той же транзакции. Клиенту достаточно получить первые пять строк.
     cursor.execute("CALL public.open_rejected_passages_cursor(%s)", ("lab07_rejected",))
     (portal,) = cursor.fetchone()
     cursor.execute(sql.SQL("FETCH FORWARD 5 FROM {}").format(sql.Identifier(portal)))
@@ -186,11 +189,58 @@ def procedure_query(cursor):
     cursor.execute(sql.SQL("CLOSE {}").format(sql.Identifier(portal)))
 
 
+def defense_queries(connection, path):
+    metadata = MetaData(schema="public")
+    with catch_warnings():
+        filterwarnings("ignore", message=r"Did not recognize type 'time_window'.*",
+                       category=SAWarning)
+        metadata.reflect(bind=connection)
+    tables = metadata.sorted_tables
+    if not tables:
+        raise ValueError("В схеме public нет таблиц. Сначала инициализируйте базу.")
+
+    collections = {}
+    for table in tables:
+        entity = make_dataclass(table.name, list(table.columns.keys()), slots=True)
+        collections[table.name] = [entity(*row) for row in connection.execute(select(table))]
+
+    print("Коллекции объектов:")
+    for table, rows in collections.items():
+        print(f"  {table}: {len(rows)}")
+        if rows:
+            print(f"    Пример: {rows[0]}")
+
+    table_queries = []
+    for table in tables:
+        rows = select(table).order_by(*table.primary_key.columns).limit(5).subquery()
+        table_queries.append(
+            select(
+                literal(table.name).label("table_name"),
+                func.coalesce(
+                    func.jsonb_agg(func.to_jsonb(rows.table_valued())),
+                    cast(literal("[]"), JSONB),
+                ).label("records"),
+            ).select_from(rows)
+        )
+
+    per_table = union_all(*table_queries).subquery("tables_data")
+    query = select(
+        func.jsonb_pretty(func.jsonb_object_agg(per_table.c.table_name, per_table.c.records))
+    )
+    document = connection.execute(query).scalar_one()
+    path.write_text(document + "\n", encoding="utf-8")
+    print(f"Выгрузка всех таблиц: {path}")
+    return collections
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--json", type=Path, default=Path(__file__).with_name("zones.json"),
+    parser.add_argument("--defense", action="store_true", help="выполнить задание на защиту")
+    parser.add_argument("--json", type=Path,
                         help="путь для выгрузки (существующий файл будет перезаписан)")
     args = parser.parse_args()
+    default_name = "database.json" if args.defense else "zones.json"
+    json_path = args.json or Path(__file__).with_name(default_name)
     # PGHOST, PGPORT, PGDATABASE, PGUSER и PGPASSWORD можно переопределить.
     settings = {
         "host": os.getenv("PGHOST", "127.0.0.1"),
@@ -200,20 +250,38 @@ def main():
         "password": os.getenv("PGPASSWORD", "secretpassword"),
     }
     try:
+        if args.defense:
+            url = URL.create(
+                "postgresql+psycopg2",
+                host=settings["host"], port=int(settings["port"]),
+                database=settings["dbname"], username=settings["user"],
+                password=settings["password"],
+            )
+            engine = create_engine(url, connect_args={"connect_timeout": 5})
+            try:
+                # Обе части задания читают один снимок базы в транзакции только для чтения.
+                with engine.connect().execution_options(
+                    isolation_level="REPEATABLE READ", postgresql_readonly=True,
+                ) as connection:
+                    defense_queries(connection, json_path)
+            finally:
+                engine.dispose()
+            return
+
         with closing(psycopg2.connect(**settings, connect_timeout=5)) as connection:
             with connection, connection.cursor() as cursor:
                 zones = load_zones(cursor)
                 print(f"Загружено зон: {len(zones)}")
                 object_queries(zones)
-                export_json(cursor, args.json)
+                export_json(cursor, json_path)
 
-            document_queries(args.json)
+            document_queries(json_path)
 
             # При исключении контекст транзакции откатит демонстрационные изменения.
             with connection, connection.cursor() as cursor:
                 database_queries(cursor)
                 procedure_query(cursor)
-    except (psycopg2.Error, OSError) as exc:
+    except (psycopg2.Error, SQLAlchemyError, OSError, ValueError) as exc:
         parser.exit(1, f"Ошибка: {exc}\n")
 
 
